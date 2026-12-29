@@ -1,0 +1,536 @@
+<!DOCTYPE html>
+<html lang="uz">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>GLB → Texture Atlas (lokal)</title>
+<style>
+  :root { --bg:#0f1115; --card:#181b22; --line:#2a2f3a; --txt:#e8ebf1; --mut:#8a93a6; --acc:#4f8cff; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--txt); font-family: system-ui, -apple-system, sans-serif; padding: 12px; padding-top: max(12px, env(safe-area-inset-top)); padding-bottom: max(12px, env(safe-area-inset-bottom)); }
+  h1 { font-size: 18px; margin: 4px 0 10px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:12px; margin-bottom:12px; }
+  .hint { color:var(--mut); font-size:13px; line-height:1.4; margin:0 0 10px; }
+  .btn { display:block; width:100%; padding:14px; border:0; border-radius:10px; background:var(--acc); color:#fff; font-size:16px; font-weight:600; text-align:center; cursor:pointer; }
+  button.btn:disabled { opacity:.4; }
+  .ghost { background:#2a2f3a; }
+  input[type=file] { display:none; }
+  #fname { color:var(--mut); font-size:13px; margin-top:8px; word-break:break-all; }
+  .row { display:flex; gap:8px; align-items:center; margin-top:10px; }
+  .row label { flex:1; color:var(--mut); font-size:14px; }
+  select, input[type=number] { background:#0f1115; color:var(--txt); border:1px solid var(--line); border-radius:8px; padding:10px; font-size:16px; width:140px; }
+  .stats { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+  .stats div { font-size:16px; font-weight:600; }
+  .stats span { display:block; color:var(--mut); font-size:12px; font-weight:400; }
+  .seg { display:flex; gap:6px; margin-bottom:8px; }
+  .seg button { flex:1; padding:9px; font-size:14px; border:0; border-radius:8px; background:#2a2f3a; color:var(--txt); }
+  .seg button.on { background:var(--acc); }
+  #view { width:100%; height:300px; display:block; border-radius:10px; background:#0a0c10; touch-action:none; }
+  #atlasPrev { width:100%; height:auto; display:block; border-radius:8px; background: repeating-conic-gradient(#1d2129 0 25%, #14171d 0 50%) 0 0 / 16px 16px; }
+  #log { font: 12px ui-monospace, monospace; color:#b6bfd0; background:#0a0c10; border-radius:8px; padding:8px; height:140px; overflow:auto; white-space:pre-wrap; }
+  .sub { color:var(--mut); font-size:12px; margin:8px 0 4px; }
+</style>
+</head>
+<body>
+
+<h1>GLB → Texture Atlas</h1>
+
+<div class="card">
+  <p class="hint">Blenderdagidek ishlaydi: barcha materiallarning asosiy rang (base color) teksturalari va ranglari bitta atlas teksturaga joylanadi, UV lar shunga moslab o‘zgartiriladi. Natija: .obj + .mtl + .png, zip ichida.</p>
+  <label class="btn" for="file">GLB fayl tanlash</label>
+  <input type="file" id="file" accept=".glb,model/gltf-binary" />
+  <div id="fname">Fayl tanlanmagan</div>
+  <div class="row"><label for="size">Atlas maks. o‘lchami</label>
+    <select id="size">
+      <option value="1024">1024 px</option>
+      <option value="2048" selected>2048 px</option>
+      <option value="4096">4096 px</option>
+    </select>
+  </div>
+  <div class="row"><label for="pad">Oraliq bo‘shliq (px)</label>
+    <input id="pad" type="number" value="4" min="0" max="64" />
+  </div>
+  <button id="build" class="btn ghost" style="margin-top:12px" disabled>Atlasni qayta yasash</button>
+</div>
+
+<div class="card">
+  <div class="stats">
+    <div><span>Mesh bo‘laklari</span><b id="sMesh">—</b></div>
+    <div><span>Materiallar (guruhlar)</span><b id="sGroups">—</b></div>
+    <div><span>Atlas o‘lchami</span><b id="sSize">—</b></div>
+    <div><span>Uchburchaklar</span><b id="sTris">—</b></div>
+  </div>
+</div>
+
+<div class="card">
+  <div class="seg">
+    <button id="mAtlas" class="on">Atlas ko‘rinishi</button>
+    <button id="mOrig">Asl model</button>
+  </div>
+  <canvas id="view"></canvas>
+</div>
+
+<div class="card">
+  <div class="sub">Atlas tekstura</div>
+  <canvas id="atlasPrev"></canvas>
+</div>
+
+<div class="card">
+  <button id="dl" class="btn" disabled>ZIP yuklab olish (.obj + .mtl + .png)</button>
+</div>
+
+<div class="card">
+  <div class="sub">Jurnal</div>
+  <div id="log"></div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
+<script type="importmap">
+{ "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+} }
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+const $ = id => document.getElementById(id);
+const logEl = $('log');
+const log = msg => { logEl.textContent += msg + '\n'; logEl.scrollTop = logEl.scrollHeight; };
+const nextPow2 = n => { let p = 1; while (p < n) p <<= 1; return p; };
+const fx = n => n.toFixed(6);
+
+// ---------- 3D ko'rinish ----------
+const canvas3d = $('view');
+const renderer = new THREE.WebGLRenderer({ canvas: canvas3d, antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+const camera = new THREE.PerspectiveCamera(45, 1, 0.01, 1e6);
+const controls = new OrbitControls(camera, canvas3d);
+controls.enableDamping = true;
+const sceneAtlas = new THREE.Scene();
+const sceneOrig = new THREE.Scene();
+for (const s of [sceneAtlas, sceneOrig]) {
+  s.add(new THREE.HemisphereLight(0xffffff, 0x445566, 1.6));
+  const d = new THREE.DirectionalLight(0xffffff, 1.8);
+  d.position.set(3, 5, 4);
+  s.add(d);
+}
+let viewMode = 'atlas';
+function resize() {
+  const w = canvas3d.clientWidth, h = canvas3d.clientHeight;
+  renderer.setSize(w, h, false);
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+}
+window.addEventListener('resize', resize);
+resize();
+renderer.setAnimationLoop(() => {
+  controls.update();
+  renderer.render(viewMode === 'atlas' ? sceneAtlas : sceneOrig, camera);
+});
+function frame(obj) {
+  const box = new THREE.Box3().setFromObject(obj);
+  if (box.isEmpty()) return;
+  const c = box.getCenter(new THREE.Vector3());
+  const r = Math.max(box.getSize(new THREE.Vector3()).length() * 0.5, 1e-3);
+  controls.target.copy(c);
+  camera.near = r / 100;
+  camera.far = r * 100;
+  camera.position.copy(c).add(new THREE.Vector3(r * 1.2, r * 0.8, r * 2.2));
+  camera.updateProjectionMatrix();
+  controls.update();
+}
+function setView(m) {
+  viewMode = m;
+  $('mAtlas').classList.toggle('on', m === 'atlas');
+  $('mOrig').classList.toggle('on', m === 'orig');
+}
+$('mAtlas').onclick = () => setView('atlas');
+$('mOrig').onclick = () => setView('orig');
+
+// ---------- Yuklash ----------
+let originalScene = null, fileBase = 'model', result = null;
+const gltfLoader = new GLTFLoader();
+
+$('file').addEventListener('change', async e => {
+  const file = e.target.files[0];
+  if (!file) return;
+  fileBase = file.name.replace(/\.glb$/i, '').replace(/[^A-Za-z0-9_\-]+/g, '_') || 'model';
+  $('fname').textContent = file.name;
+  logEl.textContent = '';
+  $('build').disabled = true;
+  $('dl').disabled = true;
+  log(`Yuklanmoqda: ${file.name} (${(file.size / 1048576).toFixed(2)} MB)`);
+  const url = URL.createObjectURL(file);
+  try {
+    const gltf = await gltfLoader.loadAsync(url);
+    originalScene = gltf.scene;
+    sceneOrig.children.filter(c => !c.isLight).forEach(c => sceneOrig.remove(c));
+    sceneOrig.add(originalScene);
+    originalScene.updateMatrixWorld(true);
+    frame(originalScene);
+    log('Yuklandi. Atlas yasalmoqda...');
+    await build();
+  } catch (err) {
+    log('Xatolik: ' + err.message);
+    console.error(err);
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+});
+$('build').onclick = () => {
+  if (originalScene) build().catch(err => log('Xatolik: ' + err.message));
+};
+
+// ---------- Yig'ish: mesh bo'laklari ----------
+function collectPieces(root) {
+  const pieces = [];
+  root.updateMatrixWorld(true);
+  root.traverse(obj => {
+    if (!obj.isMesh || !obj.geometry) return;
+    // Blender "Join" kabi: dunyo transformatsiyasi geometriyaga qo'llanadi
+    const geom = obj.geometry.clone().applyMatrix4(obj.matrixWorld);
+    const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+    const total = geom.index ? geom.index.count : geom.attributes.position.count;
+    const ranges = (Array.isArray(obj.material) && geom.groups.length)
+      ? geom.groups.map(g => ({ start: g.start, count: g.count, mat: mats[g.materialIndex] }))
+      : [{ start: 0, count: total, mat: mats[0] }];
+    for (const r of ranges) {
+      if (!r.mat || r.count < 3) continue;
+      pieces.push({
+        name: obj.name || 'mesh',
+        geom,
+        start: r.start,
+        count: Math.min(r.count, total - r.start),
+        mat: r.mat,
+      });
+    }
+  });
+  return pieces;
+}
+
+function matInfo(mat) {
+  const c = { r: 1, g: 1, b: 1 };
+  if (mat.color) mat.color.getRGB(c, THREE.SRGBColorSpace);
+  const tex = mat.map && mat.map.image && mat.map.image.width ? mat.map : null;
+  return { tex, rgb: [c.r, c.g, c.b], alpha: mat.opacity ?? 1 };
+}
+
+function forEachUsed(p, fn) {
+  const idx = p.geom.index;
+  const end = p.start + p.count;
+  for (let i = p.start; i + 2 < end; i += 3)
+    for (let k = 0; k < 3; k++) fn(idx ? idx.getX(i + k) : i + k);
+}
+
+// KHR_texture_transform va wrap rejimini UV ga qo'llaydi
+function transformUVs(attr, t) {
+  t.updateMatrix();
+  const e = t.matrix.elements;
+  const n = attr.count, out = new Float32Array(n * 2);
+  const clampU = t.wrapS === THREE.ClampToEdgeWrapping;
+  const clampV = t.wrapT === THREE.ClampToEdgeWrapping;
+  for (let i = 0; i < n; i++) {
+    const u = attr.getX(i), v = attr.getY(i);
+    let x = e[0] * u + e[3] * v + e[6];
+    let y = e[1] * u + e[4] * v + e[7];
+    if (clampU) x = Math.min(1, Math.max(0, x));
+    if (clampV) y = Math.min(1, Math.max(0, y));
+    out[2 * i] = x;
+    out[2 * i + 1] = y;
+  }
+  return out;
+}
+
+// Bir xil tekstura (va rang) -> bitta guruh; solid ranglar -> kichik bo'lak
+function groupPieces(pieces) {
+  const groups = new Map();
+  const uvCache = new Map();
+  for (const p of pieces) {
+    const m = matInfo(p.mat);
+    const rgbKey = m.rgb.map(v => Math.round(v * 255)).join(',');
+    const ch = m.tex ? (m.tex.channel || 0) : 0;
+    const uvAttr = m.tex ? p.geom.attributes[ch ? 'uv' + ch : 'uv'] : null;
+
+    if (m.tex && uvAttr) {
+      const t = m.tex;
+      const ck = `${p.geom.uuid}|${t.uuid}|${ch}`;
+      let uvs = uvCache.get(ck);
+      if (!uvs) { uvs = transformUVs(uvAttr, t); uvCache.set(ck, uvs); }
+      const key = `tex|${t.uuid}|${rgbKey}`;
+      let g = groups.get(key);
+      if (!g) {
+        g = { solid: false, tex: t, rgb: m.rgb, minU: Infinity, maxU: -Infinity, minV: Infinity, maxV: -Infinity, pieces: [] };
+        groups.set(key, g);
+      }
+      forEachUsed(p, src => {
+        const u = uvs[2 * src], v = uvs[2 * src + 1];
+        if (u < g.minU) g.minU = u;
+        if (u > g.maxU) g.maxU = u;
+        if (v < g.minV) g.minV = v;
+        if (v > g.maxV) g.maxV = v;
+      });
+      g.pieces.push({ ...p, uvs });
+    } else {
+      const key = `solid|${rgbKey}|${Math.round(m.alpha * 255)}`;
+      let g = groups.get(key);
+      if (!g) {
+        g = { solid: true, tex: null, rgb: m.rgb, alpha: m.alpha, pieces: [] };
+        groups.set(key, g);
+      }
+      g.pieces.push({ ...p, uvs: null });
+    }
+  }
+  return groups;
+}
+
+function finalizeGroup(g) {
+  if (g.maxU - g.minU < 1e-4) g.maxU = g.minU + 1e-4;
+  if (g.maxV - g.minV < 1e-4) g.maxV = g.minV + 1e-4;
+  g.uW = g.maxU - g.minU;
+  g.vH = g.maxV - g.minV;
+  g.baseW = g.uW * g.tex.image.width;
+  g.baseH = g.vH * g.tex.image.height;
+}
+
+// ---------- Packing (shelf) ----------
+function shelf(glist, dims, s, pad, maxSize) {
+  const items = glist.map((g, i) => ({
+    g,
+    w: g.solid ? 4 : Math.max(1, Math.round(dims[i].w * s)),
+    h: g.solid ? 4 : Math.max(1, Math.round(dims[i].h * s)),
+  })).sort((a, b) => b.h - a.h || b.w - a.w);
+  let x = pad, y = pad, rowH = 0, maxX = pad, maxY = pad;
+  for (const it of items) {
+    if (it.w + 2 * pad > maxSize || it.h + 2 * pad > maxSize) return null;
+    if (x + it.w + pad > maxSize) { x = pad; y += rowH + pad; rowH = 0; }
+    if (y + it.h + pad > maxSize) return null;
+    it.g.rect = { x, y, w: it.w, h: it.h };
+    x += it.w + pad;
+    rowH = Math.max(rowH, it.h);
+    maxX = Math.max(maxX, x);
+    maxY = Math.max(maxY, y + it.h);
+  }
+  return {
+    width: Math.min(maxSize, nextPow2(maxX + pad)),
+    height: Math.min(maxSize, nextPow2(maxY + pad)),
+  };
+}
+
+function pack(glist, maxSize, pad) {
+  const dims = glist.map(g => g.solid ? { w: 4, h: 4 } : { w: g.baseW, h: g.baseH });
+  let area = 0;
+  for (const d of dims) area += (d.w + pad) * (d.h + pad);
+  let s = Math.min(1, Math.sqrt(0.9 * maxSize * maxSize / Math.max(area, 1)));
+  for (let i = 0; i < 300; i++) {
+    const res = shelf(glist, dims, s, pad, maxSize);
+    if (res) return { ...res, scale: s };
+    s *= 0.94;
+  }
+  throw new Error('Teksturalarni atlasga joylashtib bo‘lmadi');
+}
+
+// ---------- Chizish ----------
+function drawTiles(ctx, g) {
+  const img = g.tex.image, sw = img.width, sh = img.height, r = g.rect;
+  const x0 = Math.floor(g.minU), x1 = Math.max(x0 + 1, Math.ceil(g.maxU));
+  const y0 = Math.floor(g.minV), y1 = Math.max(y0 + 1, Math.ceil(g.maxV));
+  // UV > 1 bo'lsa (takrorlanish) plitkalar atlasga qayta chiziladi
+  for (let ty = y0; ty < y1 && ty < y0 + 64; ty++) {
+    for (let tx = x0; tx < x1 && tx < x0 + 64; tx++) {
+      const ax = Math.max(g.minU, tx), bx = Math.min(g.maxU, tx + 1);
+      const ay = Math.max(g.minV, ty), by = Math.min(g.maxV, ty + 1);
+      if (bx <= ax || by <= ay) continue;
+      ctx.drawImage(img,
+        (ax - tx) * sw, (ay - ty) * sh, (bx - ax) * sw, (by - ay) * sh,
+        r.x + (ax - g.minU) / g.uW * r.w, r.y + (ay - g.minV) / g.vH * r.h,
+        (bx - ax) / g.uW * r.w, (by - ay) / g.vH * r.h);
+    }
+  }
+}
+
+function tint(ctx, r, rgb) {
+  const img = ctx.getImageData(r.x, r.y, r.w, r.h);
+  const d = img.data;
+  for (let i = 0; i < d.length; i += 4) {
+    d[i] *= rgb[0];
+    d[i + 1] *= rgb[1];
+    d[i + 2] *= rgb[2];
+  }
+  ctx.putImageData(img, r.x, r.y);
+}
+
+// ---------- OBJ / MTL ----------
+function buildMesh(glist, W, H, base) {
+  const P = [], T = [], N = [], F = [], blocks = [];
+  let useN = true;
+  for (const g of glist) for (const p of g.pieces) if (!p.geom.attributes.normal) useN = false;
+
+  for (const g of glist) {
+    for (const p of g.pieces) {
+      const pos = p.geom.attributes.position;
+      const nrm = p.geom.attributes.normal;
+      const idx = p.geom.index;
+      const local = new Map();
+      const vert = src => {
+        let k = local.get(src);
+        if (k !== undefined) return k;
+        k = P.length / 3;
+        P.push(pos.getX(src), pos.getY(src), pos.getZ(src));
+        if (useN) N.push(nrm.getX(src), nrm.getY(src), nrm.getZ(src));
+        if (g.solid) {
+          T.push((g.rect.x + g.rect.w / 2) / W, (g.rect.y + g.rect.h / 2) / H);
+        } else {
+          const u = (g.rect.x + (p.uvs[2 * src] - g.minU) / g.uW * g.rect.w) / W;
+          const v = (g.rect.y + (p.uvs[2 * src + 1] - g.minV) / g.vH * g.rect.h) / H;
+          T.push(u, v);
+        }
+        local.set(src, k);
+        return k;
+      };
+      const f0 = F.length;
+      const end = p.start + p.count;
+      for (let i = p.start; i + 2 < end; i += 3) {
+        const a = idx ? idx.getX(i) : i;
+        const b = idx ? idx.getX(i + 1) : i + 1;
+        const c = idx ? idx.getX(i + 2) : i + 2;
+        F.push(vert(a), vert(b), vert(c));
+      }
+      if (F.length > f0) blocks.push({ name: p.name, f0, f1: F.length });
+    }
+  }
+  if (!F.length) throw new Error('Uchburchaklar topilmadi');
+
+  const L = ['# GLB → texture atlas', `mtllib ${base}.mtl`];
+  for (let i = 0; i < P.length; i += 3) L.push(`v ${fx(P[i])} ${fx(P[i + 1])} ${fx(P[i + 2])}`);
+  for (let i = 0; i < T.length; i += 2) L.push(`vt ${fx(T[i])} ${fx(1 - T[i + 1])}`);
+  if (useN) for (let i = 0; i < N.length; i += 3) L.push(`vn ${fx(N[i])} ${fx(N[i + 1])} ${fx(N[i + 2])}`);
+  for (const b of blocks) {
+    L.push(`o ${String(b.name).replace(/\s+/g, '_')}`, 'usemtl atlas', 's off');
+    for (let f = b.f0; f < b.f1; f += 3) {
+      const a = F[f] + 1, bb = F[f + 1] + 1, c = F[f + 2] + 1;
+      L.push(useN
+        ? `f ${a}/${a}/${a} ${bb}/${bb}/${bb} ${c}/${c}/${c}`
+        : `f ${a}/${a} ${bb}/${bb} ${c}/${c}`);
+    }
+  }
+  const obj = L.join('\n') + '\n';
+  const mtl = [
+    '# texture atlas material',
+    'newmtl atlas',
+    'Ka 1.000 1.000 1.000',
+    'Kd 1.000 1.000 1.000',
+    'Ks 0.000 0.000 0.000',
+    'd 1.0',
+    'illum 1',
+    `map_Kd ${base}_atlas.png`,
+    '',
+  ].join('\n');
+
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute(P, 3));
+  geometry.setAttribute('uv', new THREE.Float32BufferAttribute(T, 2));
+  if (useN) geometry.setAttribute('normal', new THREE.Float32BufferAttribute(N, 3));
+  geometry.setIndex(F);
+  if (!useN) geometry.computeVertexNormals();
+  return { obj, mtl, geometry, triCount: F.length / 3 };
+}
+
+// ---------- Asosiy jarayon ----------
+async function build() {
+  const maxSize = +$('size').value;
+  const pad = Math.max(0, parseInt($('pad').value, 10) || 0);
+  const pieces = collectPieces(originalScene);
+  if (!pieces.length) throw new Error('GLB ichida mesh topilmadi');
+  log(`Mesh bo‘laklari: ${pieces.length}`);
+
+  const glist = [...groupPieces(pieces).values()];
+  for (const g of glist) if (!g.solid) finalizeGroup(g);
+  const texCount = glist.filter(g => !g.solid).length;
+  log(`Guruhlar: ${glist.length} (teksturali: ${texCount}, rangli: ${glist.length - texCount})`);
+
+  const packed = pack(glist, maxSize, pad);
+  const W = packed.width, H = packed.height;
+  if (packed.scale < 0.999) {
+    log(`Ogohlantirish: ${maxSize}px chegarasi tufayli teksturalar ${Math.round(packed.scale * 100)}% gacha kichraytirildi`);
+  }
+
+  const cv = document.createElement('canvas');
+  cv.width = W;
+  cv.height = H;
+  const ctx = cv.getContext('2d', { willReadFrequently: true });
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  for (const g of glist) {
+    const r = g.rect;
+    if (g.solid) {
+      ctx.fillStyle = `rgba(${g.rgb.map(v => Math.round(v * 255)).join(',')},${g.alpha})`;
+      ctx.fillRect(r.x, r.y, r.w, r.h);
+    } else {
+      drawTiles(ctx, g);
+      if (g.rgb.some(v => v < 0.999)) tint(ctx, r, g.rgb);
+    }
+  }
+
+  const mesh = buildMesh(glist, W, H, fileBase);
+  const png = await new Promise(res => cv.toBlob(res, 'image/png'));
+  result = { obj: mesh.obj, mtl: mesh.mtl, png, base: fileBase };
+
+  // Atlas preview
+  const prev = $('atlasPrev');
+  prev.width = W;
+  prev.height = H;
+  prev.getContext('2d').drawImage(cv, 0, 0);
+
+  // 3D preview
+  const tex = new THREE.CanvasTexture(cv);
+  tex.flipY = false;                       // glTF UV: (0,0) yuqori-chap
+  tex.colorSpace = THREE.SRGBColorSpace;
+  const m = new THREE.Mesh(mesh.geometry, new THREE.MeshStandardMaterial({
+    map: tex, roughness: 0.85, metalness: 0, side: THREE.DoubleSide,
+  }));
+  sceneAtlas.children.filter(c => c.isMesh).forEach(c => {
+    sceneAtlas.remove(c);
+    c.geometry.dispose();
+    c.material.map?.dispose();
+    c.material.dispose();
+  });
+  sceneAtlas.add(m);
+  frame(m);
+
+  $('sMesh').textContent = pieces.length;
+  $('sGroups').textContent = glist.length;
+  $('sSize').textContent = `${W} × ${H}`;
+  $('sTris').textContent = mesh.triCount.toLocaleString();
+  log(`Tayyor: ${W}×${H} atlas, ${mesh.triCount} ta uchburchak`);
+  $('build').disabled = false;
+  $('dl').disabled = false;
+}
+
+// ---------- ZIP (lokal, to'g'ridan-to'g'ri yuklab olish) ----------
+$('dl').onclick = async () => {
+  if (!result) return;
+  try {
+    const zip = new JSZip();
+    zip.file(`${result.base}.obj`, result.obj);
+    zip.file(`${result.base}.mtl`, result.mtl);
+    zip.file(`${result.base}_atlas.png`, result.png);
+    const blob = await zip.generateAsync({ type: 'blob', compression: 'DEFLATE' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `${result.base}_atlas.zip`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+    log(`ZIP yuklab olindi: ${result.base}_atlas.zip`);
+  } catch (err) {
+    log('ZIP xatolik: ' + err.message);
+  }
+};
+</script>
+</body>
+</html>
